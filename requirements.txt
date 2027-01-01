@@ -1,0 +1,14 @@
+google-genai>=3.11.0
+PySide6>=6.7.0
+mss>=9.0.1
+Pillow>=10.3.0
+sounddevice>=0.4.7
+numpy>=1.26.0
+pyautogui>=0.9.54
+keyboard>=0.13.5
+keyring>=25.2.0
+python-dotenv>=1.0.1
+pywin32>=306
+uiautomation>=2.0.20
+pytest>=8.2.0
+pyinstaller>=6.10.0

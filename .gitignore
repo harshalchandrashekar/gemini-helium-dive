@@ -1,0 +1,28 @@
+# Python / virtual environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Build & installer artifacts (attach Setup .exe to GitHub Releases instead)
+build/
+dist/
+*.spec.bak
+
+# Secrets & local user state (NEVER commit!)
+.env
+.env.*
+profiles.json
+settings.json
+logs/
+*.log
+*.pem
+*.key
+
+# OS / editor clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
