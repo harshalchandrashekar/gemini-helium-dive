@@ -8,6 +8,12 @@ import webbrowser
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from .background_input import (
+    UserActivityMonitor,
+    try_background_click,
+    try_background_scroll,
+    try_background_type,
+)
 from .screen_capture import MonitorInfo
 
 _KEY_ALIASES: dict[str, str] = {
@@ -60,6 +66,8 @@ class ActionOutcome:
     highlight_label: str = ""
     dry_run: bool = False
     aborted: bool = False
+    yielded: bool = False
+    used_background: bool = False
 
 
 def denormalize_point(x: float | int, y: float | int, monitor: MonitorInfo) -> tuple[int, int]:
@@ -123,12 +131,17 @@ def execute_desktop_action(
     monitor: MonitorInfo,
     *,
     dry_run: bool = False,
+    separate_ai_cursor: bool = True,
+    yield_on_user_mouse: bool = True,
+    activity_monitor: UserActivityMonitor | None = None,
     confirm_destructive: bool = True,
     confirm_callback: Callable[[str, str], bool] | None = None,
     highlight_callback: Callable[[int, int, str, str], None] | None = None,
+    cursor_callback: Callable[[int, int, str, str], None] | None = None,
+    keyboard_hud_callback: Callable[[str], None] | None = None,
     should_abort: Callable[[], bool] | None = None,
 ) -> ActionOutcome:
-    """Execute one Gemini Computer Use desktop action safely."""
+    """Execute one Gemini Computer Use desktop action with AI Ghost Cursor & background delivery."""
     params = dict(args or {})
     action = (name or "").strip().lower()
     intent = str(params.get("intent") or "").strip()
@@ -140,6 +153,8 @@ def execute_desktop_action(
     if action in ("highlight_at", "highlight_screen_region", "point_at"):
         pt = _get_xy(params, monitor)
         label = str(params.get("label") or intent or "Look here")
+        if pt and cursor_callback:
+            cursor_callback(pt[0], pt[1], label, "click")
         if pt and highlight_callback:
             highlight_callback(pt[0], pt[1], label, str(params.get("style") or "ring"))
         return ActionOutcome(ok=True, message=f"Highlighted '{label}'", screen_point=pt, highlight_label=label, dry_run=dry_run)
@@ -151,7 +166,7 @@ def execute_desktop_action(
             while time.monotonic() < end:
                 if should_abort and should_abort():
                     return ActionOutcome(ok=False, message="Aborted during wait.", aborted=True)
-                time.sleep(0.1)
+                time.sleep(0.08)
         return ActionOutcome(ok=True, message=f"Waited {secs:.1f}s", dry_run=dry_run)
 
     # Safety confirmation gate
@@ -164,11 +179,19 @@ def execute_desktop_action(
                 return ActionOutcome(ok=False, message=f"Blocked by user: {reason}", aborted=False)
 
     pt = _get_xy(params, monitor)
+    if pt and cursor_callback:
+        cursor_callback(pt[0], pt[1], intent or action, "click")
     if pt and highlight_callback:
         highlight_callback(pt[0], pt[1], intent or action, "click")
 
     if dry_run:
         target_str = f" at {pt}" if pt else ""
+        if keyboard_hud_callback and action in ("type_text_at", "type_text", "type"):
+            keyboard_hud_callback(f'"{str(params.get("text", ""))[:26]}"')
+        elif keyboard_hud_callback and action in ("key_combination", "press_key", "key_press", "hotkey", "press_key_combination"):
+            keys = parse_key_combination(params.get("keys") or params.get("key_combination") or params.get("key"))
+            if keys:
+                keyboard_hud_callback("+".join(k.upper() for k in keys))
         return ActionOutcome(
             ok=True,
             message=f"[DRY RUN] Would run {action}{target_str}" + (f" — {intent}" if intent else ""),
@@ -177,14 +200,68 @@ def execute_desktop_action(
             dry_run=True,
         )
 
+    # Try non-stealing background AI Cursor / Keyboard delivery first!
+    if separate_ai_cursor:
+        if action in ("click_at", "click", "left_click") and pt:
+            bg = try_background_click(pt[0], pt[1], button="left", double=False)
+            if bg.handled and bg.ok:
+                return ActionOutcome(True, bg.message, pt, intent, used_background=True)
+        elif action in ("double_click_at", "double_click") and pt:
+            bg = try_background_click(pt[0], pt[1], button="left", double=True)
+            if bg.handled and bg.ok:
+                return ActionOutcome(True, bg.message, pt, intent, used_background=True)
+        elif action in ("right_click_at", "right_click", "context_click") and pt:
+            bg = try_background_click(pt[0], pt[1], button="right", double=False)
+            if bg.handled and bg.ok:
+                return ActionOutcome(True, bg.message, pt, intent, used_background=True)
+        elif action in ("type_text_at", "type_text", "type"):
+            text = str(params.get("text", ""))
+            if keyboard_hud_callback:
+                keyboard_hud_callback(f'Typing "{text[:24]}"')
+            bg = try_background_type(
+                text,
+                x=pt[0] if pt else None,
+                y=pt[1] if pt else None,
+                clear_first=bool(params.get("clear_before_typing", params.get("clear", False))),
+                press_enter=bool(params.get("press_enter", False)),
+            )
+            if bg.handled and bg.ok:
+                return ActionOutcome(True, bg.message, pt, intent, used_background=True)
+        elif action in ("scroll_document", "scroll_at", "scroll") and pt:
+            direction = str(params.get("direction", "down")).lower()
+            raw_mag = params.get("magnitude", params.get("magnitude_in_pixels", 400))
+            try:
+                mag = int(float(raw_mag))
+            except (TypeError, ValueError):
+                mag = 400
+            clicks = max(1, min(15, int(round(abs(mag) / 100.0)) or 4))
+            bg = try_background_scroll(pt[0], pt[1], direction, clicks)
+            if bg.handled and bg.ok:
+                return ActionOutcome(True, bg.message, pt, intent, used_background=True)
+
+    # Hardware fallback: yield immediately if user is actively moving their physical mouse!
+    if yield_on_user_mouse and activity_monitor is not None:
+        if activity_monitor.user_recently_moved(within_sec=1.5):
+            if pt and cursor_callback:
+                cursor_callback(pt[0], pt[1], "Yielded — your mouse active", "yield")
+            return ActionOutcome(
+                ok=False,
+                message="Yielded to your real mouse cursor (paused hardware takeover). Stop moving briefly or target a standard UIA window.",
+                screen_point=pt,
+                highlight_label=intent,
+                yielded=True,
+            )
+
     import pyautogui  # noqa: PLC0415
 
     pyautogui.FAILSAFE = True
-    pyautogui.PAUSE = 0.06
+    pyautogui.PAUSE = 0.03
 
     try:
         if action in ("click_at", "click", "left_click"):
             if pt:
+                if activity_monitor:
+                    activity_monitor.mark_ai_moved_cursor(pt[0], pt[1])
                 pyautogui.click(pt[0], pt[1], button="left")
             else:
                 pyautogui.click(button="left")
@@ -192,6 +269,8 @@ def execute_desktop_action(
 
         if action in ("double_click_at", "double_click"):
             if pt:
+                if activity_monitor:
+                    activity_monitor.mark_ai_moved_cursor(pt[0], pt[1])
                 pyautogui.doubleClick(pt[0], pt[1])
             else:
                 pyautogui.doubleClick()
@@ -199,13 +278,17 @@ def execute_desktop_action(
 
         if action in ("triple_click_at", "triple_click"):
             if pt:
-                pyautogui.click(pt[0], pt[1], clicks=3, interval=0.08)
+                if activity_monitor:
+                    activity_monitor.mark_ai_moved_cursor(pt[0], pt[1])
+                pyautogui.click(pt[0], pt[1], clicks=3, interval=0.06)
             else:
-                pyautogui.click(clicks=3, interval=0.08)
+                pyautogui.click(clicks=3, interval=0.06)
             return ActionOutcome(True, f"Triple-clicked {pt or 'cursor'}", pt, intent)
 
         if action in ("right_click_at", "right_click", "context_click"):
             if pt:
+                if activity_monitor:
+                    activity_monitor.mark_ai_moved_cursor(pt[0], pt[1])
                 pyautogui.rightClick(pt[0], pt[1])
             else:
                 pyautogui.rightClick()
@@ -213,6 +296,8 @@ def execute_desktop_action(
 
         if action in ("middle_click_at", "middle_click"):
             if pt:
+                if activity_monitor:
+                    activity_monitor.mark_ai_moved_cursor(pt[0], pt[1])
                 pyautogui.middleClick(pt[0], pt[1])
             else:
                 pyautogui.middleClick()
@@ -220,11 +305,18 @@ def execute_desktop_action(
 
         if action in ("hover_at", "mouse_move", "move"):
             if pt:
-                pyautogui.moveTo(pt[0], pt[1], duration=0.18)
+                if separate_ai_cursor and cursor_callback:
+                    cursor_callback(pt[0], pt[1], intent or "Hovering", "click")
+                    return ActionOutcome(True, f"Moved AI cursor to {pt}", pt, intent, used_background=True)
+                if activity_monitor:
+                    activity_monitor.mark_ai_moved_cursor(pt[0], pt[1])
+                pyautogui.moveTo(pt[0], pt[1], duration=0.14)
             return ActionOutcome(True, f"Moved cursor to {pt}", pt, intent)
 
         if action in ("mouse_down", "left_mouse_down"):
             if pt:
+                if activity_monitor:
+                    activity_monitor.mark_ai_moved_cursor(pt[0], pt[1])
                 pyautogui.mouseDown(pt[0], pt[1], button=str(params.get("button", "left")))
             else:
                 pyautogui.mouseDown(button=str(params.get("button", "left")))
@@ -246,8 +338,10 @@ def execute_desktop_action(
             elif "to_x" in params and "to_y" in params:
                 end_pt = denormalize_point(params["to_x"], params["to_y"], monitor)
             if pt and end_pt:
-                pyautogui.moveTo(pt[0], pt[1], duration=0.12)
-                pyautogui.dragTo(end_pt[0], end_pt[1], duration=0.35, button="left")
+                if activity_monitor:
+                    activity_monitor.mark_ai_moved_cursor(end_pt[0], end_pt[1])
+                pyautogui.moveTo(pt[0], pt[1], duration=0.1)
+                pyautogui.dragTo(end_pt[0], end_pt[1], duration=0.28, button="left")
                 return ActionOutcome(True, f"Dragged {pt} -> {end_pt}", end_pt, intent)
             return ActionOutcome(False, f"Drag missing start/destination coords: {params}")
 
@@ -255,16 +349,19 @@ def execute_desktop_action(
             text = str(params.get("text", ""))
             clear_first = bool(params.get("clear_before_typing", params.get("clear", False)))
             press_enter = bool(params.get("press_enter", False))
+            if keyboard_hud_callback:
+                keyboard_hud_callback(f'"{text[:26]}"')
             if pt:
+                if activity_monitor:
+                    activity_monitor.mark_ai_moved_cursor(pt[0], pt[1])
                 pyautogui.click(pt[0], pt[1])
-                time.sleep(0.08)
+                time.sleep(0.05)
             if clear_first:
                 pyautogui.hotkey("ctrl", "a")
                 pyautogui.press("backspace")
-                time.sleep(0.05)
-            # Use write for ASCII; fallback to clipboard paste for Unicode/newlines reliability
+                time.sleep(0.03)
             if all(ord(ch) < 128 and ch != "\n" for ch in text):
-                pyautogui.write(text, interval=0.015)
+                pyautogui.write(text, interval=0.008)
             else:
                 _paste_unicode_text(text, pyautogui)
             if press_enter:
@@ -278,21 +375,21 @@ def execute_desktop_action(
                 mag = int(float(raw_mag))
             except (TypeError, ValueError):
                 mag = 400
-            # Convert pixel-like magnitudes into wheel clicks (clamped gently)
             clicks = max(1, min(20, int(round(abs(mag) / 100.0)) or 4))
             if pt:
-                pyautogui.moveTo(pt[0], pt[1], duration=0.08)
+                if activity_monitor:
+                    activity_monitor.mark_ai_moved_cursor(pt[0], pt[1])
+                pyautogui.moveTo(pt[0], pt[1], duration=0.05)
             if direction in ("down", "south"):
-                pyautogui.scroll(-clicks * 120 if _is_windows_wheel_raw(pyautogui) else -clicks)
+                pyautogui.scroll(-clicks)
             elif direction in ("up", "north"):
-                pyautogui.scroll(clicks * 120 if _is_windows_wheel_raw(pyautogui) else clicks)
+                pyautogui.scroll(clicks)
             elif direction in ("right", "east"):
                 pyautogui.hscroll(clicks)
             elif direction in ("left", "west"):
                 pyautogui.hscroll(-clicks)
             else:
-                dy = int(params.get("delta_y", -clicks))
-                pyautogui.scroll(dy)
+                pyautogui.scroll(int(params.get("delta_y", -clicks)))
             return ActionOutcome(True, f"Scrolled {direction} ({clicks})", pt, intent)
 
         if action in ("key_combination", "press_key", "key_press", "hotkey", "press_key_combination"):
@@ -301,6 +398,8 @@ def execute_desktop_action(
             )
             if not keys:
                 return ActionOutcome(False, f"No keys provided in {params}")
+            if keyboard_hud_callback:
+                keyboard_hud_callback("+".join(k.upper() for k in keys))
             if len(keys) == 1:
                 pyautogui.press(keys[0])
             else:

@@ -159,12 +159,16 @@ class SettingsTab(QWidget):
 
         self.throttle_spin = QDoubleSpinBox()
         self.throttle_spin.setRange(0.0, 60.0)
-        self.throttle_spin.setSingleStep(1.0)
+        self.throttle_spin.setSingleStep(0.5)
         self.throttle_spin.setSuffix(" sec")
-        fs.addRow("Min delay between calls:", self.throttle_spin)
+        fs.addRow("Min fixed gap (0 = adaptive):", self.throttle_spin)
+
+        self.rpm_spin = QSpinBox()
+        self.rpm_spin.setRange(1, 120)
+        fs.addRow("Free-tier RPM cap:", self.rpm_spin)
 
         self.delay_spin = QDoubleSpinBox()
-        self.delay_spin.setRange(0.15, 5.0)
+        self.delay_spin.setRange(0.1, 5.0)
         self.delay_spin.setSingleStep(0.1)
         self.delay_spin.setSuffix(" sec")
         fs.addRow("Settle delay after click:", self.delay_spin)
@@ -174,6 +178,16 @@ class SettingsTab(QWidget):
         self.fade_spin.setSingleStep(0.5)
         self.fade_spin.setSuffix(" sec")
         fs.addRow("Overlay fade time:", self.fade_spin)
+
+        self.bg_cursor_chk = QCheckBox(
+            "Separate AI Ghost Cursor & Virtual Keyboard (background UIA/PostMessage — keeps your mouse free)"
+        )
+        fs.addRow(self.bg_cursor_chk)
+
+        self.yield_chk = QCheckBox(
+            "Yield immediately if I move my real physical mouse during fallback takeover"
+        )
+        fs.addRow(self.yield_chk)
 
         self.dry_run_chk = QCheckBox("Dry-Run / Highlight-Only Mode (never move mouse or type — great for testing)")
         fs.addRow(self.dry_run_chk)
@@ -210,7 +224,7 @@ class SettingsTab(QWidget):
         self.overlay_chk = QCheckBox("Show glowing click-through highlights & intent labels on screen")
         fs.addRow(self.overlay_chk)
 
-        self.pill_chk = QCheckBox("Show floating Mini Pill bar on startup")
+        self.pill_chk = QCheckBox("Start minimized as floating animated Webcam Orb (click orb for controls)")
         fs.addRow(self.pill_chk)
 
         self.custom_prompt_edit = QPlainTextEdit()
@@ -252,8 +266,11 @@ class SettingsTab(QWidget):
         self._set_combo_data(self.speaker_combo, s.output_device_index)
         self.max_steps_spin.setValue(s.max_steps_per_task)
         self.throttle_spin.setValue(s.min_request_interval_sec)
+        self.rpm_spin.setValue(s.rpm_limit_free)
         self.delay_spin.setValue(s.action_delay_sec)
         self.fade_spin.setValue(s.overlay_fade_seconds)
+        self.bg_cursor_chk.setChecked(s.separate_ai_cursor)
+        self.yield_chk.setChecked(s.yield_on_user_mouse)
         self.dry_run_chk.setChecked(s.dry_run_mode)
         self.guide_fallback_chk.setChecked(s.guide_mode_fallback)
         self.confirm_chk.setChecked(s.confirm_destructive_actions)
@@ -261,7 +278,7 @@ class SettingsTab(QWidget):
         self.uia_chk.setChecked(s.use_accessibility_tree)
         self._refresh_cua_status()
         self.overlay_chk.setChecked(s.show_overlay_highlights)
-        self.pill_chk.setChecked(s.show_mini_pill_on_start)
+        self.pill_chk.setChecked(s.start_minimized_to_orb)
         self.custom_prompt_edit.setPlainText(s.custom_system_prompt)
 
     @staticmethod
@@ -294,15 +311,18 @@ class SettingsTab(QWidget):
         s.output_device_index = self.speaker_combo.currentData()
         s.max_steps_per_task = int(self.max_steps_spin.value())
         s.min_request_interval_sec = float(self.throttle_spin.value())
+        s.rpm_limit_free = int(self.rpm_spin.value())
         s.action_delay_sec = float(self.delay_spin.value())
         s.overlay_fade_seconds = float(self.fade_spin.value())
+        s.separate_ai_cursor = self.bg_cursor_chk.isChecked()
+        s.yield_on_user_mouse = self.yield_chk.isChecked()
         s.dry_run_mode = self.dry_run_chk.isChecked()
         s.guide_mode_fallback = self.guide_fallback_chk.isChecked()
         s.confirm_destructive_actions = self.confirm_chk.isChecked()
         s.prompt_injection_detection = self.prompt_inj_chk.isChecked()
         s.use_accessibility_tree = self.uia_chk.isChecked()
         s.show_overlay_highlights = self.overlay_chk.isChecked()
-        s.show_mini_pill_on_start = self.pill_chk.isChecked()
+        s.start_minimized_to_orb = self.pill_chk.isChecked()
         s.custom_system_prompt = self.custom_prompt_edit.toPlainText().strip()
         s.clamp()
         self.save_settings()

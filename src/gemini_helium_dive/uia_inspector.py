@@ -87,7 +87,7 @@ def inspect_active_window_elements(
     try:
         import uiautomation as auto  # noqa: PLC0415
 
-        auto.SetGlobalSearchTimeout(0.4)
+        auto.SetGlobalSearchTimeout(0.15)
         fg = auto.GetForegroundControl()
         if fg is not None:
             if not window_title:
@@ -110,10 +110,10 @@ def inspect_active_window_elements(
             stack: list[tuple[Any, int]] = [(fg, 0)]
             visited = 0
 
-            while stack and len(elements) < max_elements and visited < 320:
+            while stack and len(elements) < max_elements and visited < 190:
                 ctrl, depth = stack.pop(0)
                 visited += 1
-                if depth > 6:
+                if depth > 5:
                     continue
                 try:
                     ctype = ctrl.ControlTypeName

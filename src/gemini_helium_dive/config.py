@@ -75,8 +75,11 @@ class AppSettings:
     action_image_max_width: int = 1280
     monitor_index: int = 1
     max_steps_per_task: int = 12
-    action_delay_sec: float = 0.65
-    min_request_interval_sec: float = 12.0  # Safe default for ~5 RPM free tier
+    action_delay_sec: float = 0.35
+    min_request_interval_sec: float = 0.0  # Adaptive RPM window replaces fixed 12s stalls
+    rpm_limit_free: int = 5
+    separate_ai_cursor: bool = True
+    yield_on_user_mouse: bool = True
     dry_run_mode: bool = False
     guide_mode_fallback: bool = True
     confirm_destructive_actions: bool = True
@@ -84,7 +87,8 @@ class AppSettings:
     use_accessibility_tree: bool = True
     auto_failover_on_429: bool = False
     show_overlay_highlights: bool = True
-    show_mini_pill_on_start: bool = True
+    start_minimized_to_orb: bool = True
+    show_mini_pill_on_start: bool = False
     overlay_fade_seconds: float = 3.5
     input_device_index: int | None = None
     output_device_index: int | None = None
@@ -126,8 +130,9 @@ class AppSettings:
         self.action_image_max_width = max(800, min(1920, int(self.action_image_max_width)))
         self.monitor_index = max(1, int(self.monitor_index))
         self.max_steps_per_task = max(1, min(50, int(self.max_steps_per_task)))
-        self.action_delay_sec = max(0.15, min(5.0, float(self.action_delay_sec)))
+        self.action_delay_sec = max(0.1, min(5.0, float(self.action_delay_sec)))
         self.min_request_interval_sec = max(0.0, min(60.0, float(self.min_request_interval_sec)))
+        self.rpm_limit_free = max(1, min(120, int(self.rpm_limit_free)))
         self.overlay_fade_seconds = max(1.0, min(15.0, float(self.overlay_fade_seconds)))
         self.saved_daily_limit_hint = max(1, min(100000, int(self.saved_daily_limit_hint)))
 

@@ -45,7 +45,7 @@ if ($isccProc.ExitCode -ne 0) {
     throw "ISCC failed with exit code $($isccProc.ExitCode)"
 }
 
-$SetupExe = Join-Path $Root "dist\installer\GeminiHeliumDive-Setup-1.0.0.exe"
+$SetupExe = Join-Path $Root "dist\installer\GeminiHeliumDive-Setup-1.1.0.exe"
 if (-not (Test-Path $SetupExe)) {
     throw "Expected installer not found at $SetupExe"
 }

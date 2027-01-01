@@ -17,6 +17,7 @@ hiddenimports = [
     "win32api",
     "win32cred",
     "win32gui",
+    "win32process",
     "win32timezone",
     "uiautomation",
     "comtypes",

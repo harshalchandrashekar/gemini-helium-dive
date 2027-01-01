@@ -221,3 +221,46 @@ def test_uia_normalize_and_cua_detector() -> None:
     assert _normalize_rect_center(100, 100, 90, 200, mon) is None  # invalid empty rect
     found, msg = detect_cua_driver()
     assert isinstance(found, bool) and len(msg) > 0
+
+
+def test_adaptive_rate_limiter_zero_delay_first_burst() -> None:
+    from gemini_helium_dive.computer_use_agent import AdaptiveRateLimiter
+
+    lim = AdaptiveRateLimiter()
+    # First 5 calls inside 60s have ZERO artificial wait (no 12s stall!)
+    for i in range(5):
+        assert lim.required_wait(rpm_limit=5, min_interval=0.0, now=100.0 + i) == 0.0
+        lim.mark(now=100.0 + i)
+    # 6th call waits only until oldest timestamp exits the 60s window
+    wait = lim.required_wait(rpm_limit=5, min_interval=0.0, now=110.0)
+    assert 49.0 < wait < 51.0
+    # After window clears, wait returns to 0
+    assert lim.required_wait(rpm_limit=5, min_interval=0.0, now=161.0) == 0.0
+
+
+def test_separate_ai_cursor_callbacks_and_dry_run_key_hud() -> None:
+    mon = MonitorInfo(1, 0, 0, 1920, 1080)
+    cursor_events = []
+    hud_events = []
+    out = execute_desktop_action(
+        "type_text_at",
+        {"x": 500, "y": 500, "text": "Hello", "intent": "Type greeting"},
+        mon,
+        dry_run=True,
+        separate_ai_cursor=True,
+        cursor_callback=lambda x, y, l, m: cursor_events.append((x, y, l, m)),
+        keyboard_hud_callback=hud_events.append,
+    )
+    assert out.ok and out.dry_run
+    assert cursor_events == [(960, 540, "Type greeting", "click")]
+    assert hud_events == ['"Hello"']
+
+
+def test_user_activity_monitor_yield_detection() -> None:
+    from gemini_helium_dive.background_input import UserActivityMonitor
+
+    mon = UserActivityMonitor(move_threshold_px=15)
+    # Force an AI cursor location far from actual mouse to prove user-move triggers yield
+    mon.mark_ai_moved_cursor(-9999, -9999)
+    assert mon.poll() is True
+    assert mon.user_recently_moved(within_sec=2.0) is True

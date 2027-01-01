@@ -5,13 +5,16 @@ from __future__ import annotations
 import json
 import threading
 import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from .background_input import UserActivityMonitor
 from .config import AppSettings
 from .desktop_actions import ActionOutcome, execute_desktop_action
 from .key_store import AccountProfile, KeyStore
-from .screen_capture import capture_screen
+from .screen_capture import CapturedFrame, capture_screen
 from .thinking_router import choose_thinking_level
 from .uia_inspector import format_accessibility_hint
 
@@ -161,6 +164,50 @@ def _step_attr(step: Any, key: str, default: Any = None) -> Any:
     return getattr(step, key, default)
 
 
+class AdaptiveRateLimiter:
+    """Sliding 60s RPM limiter: ZERO delay on first burst, sleeps only when cap nears."""
+
+    def __init__(self) -> None:
+        self._timestamps: deque[float] = deque()
+
+    def required_wait(self, *, rpm_limit: int, min_interval: float = 0.0, now: float | None = None) -> float:
+        ts = now if now is not None else time.monotonic()
+        while self._timestamps and (ts - self._timestamps[0]) >= 60.0:
+            self._timestamps.popleft()
+        wait = 0.0
+        if min_interval > 0 and self._timestamps:
+            wait = max(wait, min_interval - (ts - self._timestamps[-1]))
+        if rpm_limit > 0 and len(self._timestamps) >= rpm_limit:
+            wait = max(wait, 60.0 - (ts - self._timestamps[0]) + 0.15)
+        return max(0.0, wait)
+
+    def mark(self, now: float | None = None) -> None:
+        self._timestamps.append(now if now is not None else time.monotonic())
+
+
+def _capture_and_inspect(settings: AppSettings) -> tuple[CapturedFrame, str]:
+    """Capture screen and inspect Windows UIA tree concurrently to cut step latency."""
+    if not settings.use_accessibility_tree:
+        return (
+            capture_screen(
+                monitor_index=settings.monitor_index,
+                max_width=settings.action_image_max_width,
+                prefer_png=False,
+            ),
+            "",
+        )
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        frame_fut = pool.submit(
+            capture_screen,
+            monitor_index=settings.monitor_index,
+            max_width=settings.action_image_max_width,
+            prefer_png=False,
+        )
+        frame = frame_fut.result()
+        hint = format_accessibility_hint(frame.monitor, max_elements=32)
+        return frame, hint
+
+
 class ComputerUseAgent:
     """Runs `gemini-helium` desktop automation loops safely in a background thread."""
 
@@ -170,16 +217,23 @@ class ComputerUseAgent:
         get_settings: Callable[[], AppSettings],
         on_event: Callable[[AgentEvent], None],
         highlight_callback: Callable[[int, int, str, str], None] | None = None,
+        cursor_callback: Callable[[int, int, str, str], None] | None = None,
+        keyboard_hud_callback: Callable[[str], None] | None = None,
         confirm_callback: Callable[[str, str], bool] | None = None,
     ) -> None:
         self.key_store = key_store
         self.get_settings = get_settings
         self.on_event = on_event
         self.highlight_callback = highlight_callback
+        self.cursor_callback = cursor_callback
+        self.keyboard_hud_callback = keyboard_hud_callback
         self.confirm_callback = confirm_callback
+        self.activity_monitor = UserActivityMonitor()
         self._abort_event = threading.Event()
         self._running = threading.Lock()
-        self._last_request_ts = 0.0
+        self._limiter = AdaptiveRateLimiter()
+        self._cached_client: Any = None
+        self._cached_client_key: str | None = None
 
     @property
     def is_running(self) -> bool:
@@ -192,16 +246,25 @@ class ComputerUseAgent:
     def _should_abort(self) -> bool:
         return self._abort_event.is_set()
 
-    def _throttle(self, min_interval: float) -> None:
-        if min_interval <= 0:
-            return
-        elapsed = time.monotonic() - self._last_request_ts
-        wait = min_interval - elapsed
+    def _get_client(self, api_key: str) -> Any:
+        """Reuse HTTPS keep-alive genai.Client across steps until api_key changes."""
+        if self._cached_client is not None and self._cached_client_key == api_key:
+            return self._cached_client
+        from google import genai  # noqa: PLC0415
+
+        self._cached_client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
+        self._cached_client_key = api_key
+        return self._cached_client
+
+    def _throttle(self, settings: AppSettings, tier: str) -> None:
+        rpm = 0 if tier == "paid" else settings.rpm_limit_free
+        wait = self._limiter.required_wait(rpm_limit=rpm, min_interval=settings.min_request_interval_sec)
         if wait > 0:
+            self.on_event(AgentEvent("status", f"RPM guard: waiting {wait:.1f}s to stay under Free Tier limit..."))
             end = time.monotonic() + wait
             while time.monotonic() < end and not self._should_abort():
                 time.sleep(0.1)
-        self._last_request_ts = time.monotonic()
+        self._limiter.mark()
 
     def run_task(self, goal: str, *, complexity_hint: str | None = None) -> str:
         """Execute a desktop task synchronously (invoke from a worker thread)."""
@@ -215,25 +278,16 @@ class ComputerUseAgent:
         try:
             profile, api_key = self._resolve_account(settings)
             if not profile or not api_key:
-                msg = "No Gemini API key configured. Open the Accounts tab to add one."
+                msg = "No Gemini API key configured. Open Studio -> Accounts & API Keys to add one."
                 self.on_event(AgentEvent("error", msg))
                 return msg
 
-            from google import genai  # noqa: PLC0415
+            client = self._get_client(api_key)
 
-            client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
-
-            self.on_event(AgentEvent("status", f"Capturing screen for task: {goal}"))
-            frame = capture_screen(
-                monitor_index=settings.monitor_index,
-                max_width=settings.action_image_max_width,
-                prefer_png=False,
-            )
+            self.on_event(AgentEvent("status", f"Scanning screen for: {goal}"))
+            frame, uia_hint = _capture_and_inspect(settings)
             self.on_event(AgentEvent("frame", "Initial screen", {"bytes": frame.data}))
 
-            uia_hint = ""
-            if settings.use_accessibility_tree:
-                uia_hint = format_accessibility_hint(frame.monitor, max_elements=36)
             initial_text = f"{goal}\n\n{uia_hint}" if uia_hint else goal
             current_input: list[dict[str, Any]] = [
                 {"type": "text", "text": initial_text},
@@ -250,13 +304,13 @@ class ComputerUseAgent:
                     final_text = "Task stopped by user."
                     break
 
-                # Refresh active account each turn in case user switched accounts live
+                # Refresh active account & reuse client if unchanged
                 profile, api_key = self._resolve_account(settings, current=profile)
                 if not profile or not api_key:
                     final_text = "Stopped: active API key was removed."
                     self.on_event(AgentEvent("error", final_text))
                     break
-                client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
+                client = self._get_client(api_key)
 
                 decision = choose_thinking_level(
                     goal,
@@ -295,7 +349,7 @@ class ComputerUseAgent:
                         cu_tool["enable_prompt_injection_detection"] = True
                     tools = [cu_tool]
 
-                self._throttle(settings.min_request_interval_sec)
+                self._throttle(settings, profile.tier)
                 if self._should_abort():
                     final_text = "Task stopped by user."
                     break
@@ -399,16 +453,24 @@ class ComputerUseAgent:
                         args,
                         frame.monitor,
                         dry_run=settings.dry_run_mode,
+                        separate_ai_cursor=settings.separate_ai_cursor,
+                        yield_on_user_mouse=settings.yield_on_user_mouse,
+                        activity_monitor=self.activity_monitor,
                         confirm_destructive=settings.confirm_destructive_actions,
                         confirm_callback=self.confirm_callback,
                         highlight_callback=self.highlight_callback if settings.show_overlay_highlights else None,
+                        cursor_callback=self.cursor_callback if settings.show_overlay_highlights else None,
+                        keyboard_hud_callback=self.keyboard_hud_callback if settings.show_overlay_highlights else None,
                         should_abort=self._should_abort,
                     )
+                    if outcome.yielded:
+                        self.on_event(AgentEvent("yield", outcome.message, {"action": fname}))
                     intent = str(args.get("intent") or args.get("label") or "")
+                    mode_tag = "BG" if outcome.used_background else "FG"
                     self.on_event(
                         AgentEvent(
                             "step",
-                            f"[{decision.level.upper()}] {fname} -> {outcome.message}"
+                            f"[{decision.level.upper()} · {mode_tag}] {fname} -> {outcome.message}"
                             + (f" ({intent})" if intent and intent not in outcome.message else "")
                             + f" [{latency_ms} ms]",
                             {
@@ -419,6 +481,8 @@ class ComputerUseAgent:
                                 "latency_ms": latency_ms,
                                 "ok": outcome.ok,
                                 "dry_run": outcome.dry_run,
+                                "background": outcome.used_background,
+                                "yielded": outcome.yielded,
                             },
                         )
                     )
@@ -428,22 +492,14 @@ class ComputerUseAgent:
                         final_text = outcome.message
                         break
 
-                    if not outcome.ok:
+                    if not outcome.ok and not outcome.yielded:
                         any_error = True
 
                     time.sleep(settings.action_delay_sec)
-                    frame = capture_screen(
-                        monitor_index=settings.monitor_index,
-                        max_width=settings.action_image_max_width,
-                        prefer_png=False,
-                    )
+                    frame, next_hint = _capture_and_inspect(settings)
                     self.on_event(AgentEvent("frame", f"After step {step_idx + 1}", {"bytes": frame.data}))
 
-                    uia_suffix = ""
-                    if settings.use_accessibility_tree:
-                        hint = format_accessibility_hint(frame.monitor, max_elements=30)
-                        if hint:
-                            uia_suffix = f"\n\n{hint}"
+                    uia_suffix = f"\n\n{next_hint}" if next_hint else ""
                     responses.append(
                         {
                             "type": "function_result",
